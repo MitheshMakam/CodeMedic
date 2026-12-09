@@ -130,7 +130,7 @@ Create `.env` file:
 
 ```env
 GEMINI_API_KEY=your_google_ai_studio_api_key
-GEMINI_MODEL=gemini-3.8-flash
+GEMINI_MODEL=gemini-3.6-flash
 CORS_ORIGINS=http://localhost:5173
 ```
 

@@ -3,7 +3,7 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 class Settings(BaseSettings):
     gemini_api_key: str | None = None
-    gemini_model: str = "gemini-3.8-flash"
+    gemini_model: str = "gemini-3.6-flash"
     # Temporary compatibility: the existing Render service stores a Gemini
     # API key under OPENAI_API_KEY. Remove this alias after migration.
     openai_api_key: str | None = None

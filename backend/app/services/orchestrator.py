@@ -9,7 +9,10 @@ class ReviewOrchestrator:
 
     def run(self, snapshot: RepositorySnapshot, source: dict[str, str]) -> Iterator[ProgressEvent]:
         for stage, message in self.stages:
-            yield ProgressEvent(step=stage, status="running", message=message)
-            findings = scan(source, security_only=stage == "security") if stage in {"bugs", "security", "analyze"} else []
-            report = self.ai.review(stage, snapshot, source, findings)
+            yield ProgressEvent(step=stage, status="running", message=f"Queued for the single repository review: {message}")
+
+        findings = scan(source)
+        reports = self.ai.review_all(snapshot, source, findings)
+        for stage, message in self.stages:
+            report = reports[stage]
             yield ProgressEvent(step=stage, status="completed", message=f"{stage.title()} complete", data=report)
