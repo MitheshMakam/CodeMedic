@@ -50,6 +50,7 @@ class ReviewResponse(BaseModel):
     findings: list[Finding] = []
     snapshot: RepositorySnapshot | None = None
     ai_enriched: bool = False
+    ai_notice: str | None = None
 
 class ProgressEvent(BaseModel):
     step: str
