@@ -1,45 +1,94 @@
 import logging
+import tempfile
 from collections import defaultdict
-from github import Github, Auth
+
 from fastapi import HTTPException
+from git import Repo
+from git.exc import GitCommandError
+
 from app.core.config import get_settings
 from app.schemas.review import RepositorySnapshot
 from app.utils.github import parse_github_url
 
 logger = logging.getLogger(__name__)
+
 SKIPPED = {"node_modules", ".git", "dist", "build", ".next", "vendor", "coverage"}
-TEXT_EXTENSIONS = {".py", ".js", ".jsx", ".ts", ".tsx", ".go", ".java", ".rb", ".php", ".cs", ".rs", ".vue", ".html", ".css", ".sql", ".yml", ".yaml", ".json", ".md"}
+TEXT_EXTENSIONS = {
+    ".py", ".js", ".jsx", ".ts", ".tsx", ".go", ".java", ".rb", ".php",
+    ".cs", ".rs", ".vue", ".html", ".css", ".sql", ".yml", ".yaml",
+    ".json", ".md",
+}
+LANGUAGE_BY_EXTENSION = {
+    ".py": "Python", ".js": "JavaScript", ".jsx": "JavaScript", ".ts": "TypeScript",
+    ".tsx": "TypeScript", ".go": "Go", ".java": "Java", ".rb": "Ruby",
+    ".php": "PHP", ".cs": "C#", ".rs": "Rust", ".vue": "Vue", ".html": "HTML",
+    ".css": "CSS", ".sql": "SQL", ".yml": "YAML", ".yaml": "YAML",
+}
+
 
 class RepositoryService:
     def __init__(self) -> None:
-        settings = get_settings()
-        self.client = Github(auth=Auth.Token(settings.github_token)) if settings.github_token else Github()
-        self.settings = settings
+        self.settings = get_settings()
 
     def snapshot(self, url: str) -> tuple[RepositorySnapshot, dict[str, str]]:
         owner, repo_name = parse_github_url(url)
+        clone_url = f"https://github.com/{owner}/{repo_name}.git"
+
         try:
-            repo = self.client.get_repo(f"{owner}/{repo_name}")
-            contents = repo.get_contents("")
+            with tempfile.TemporaryDirectory(prefix="codemedic-repository-") as directory:
+                repo = Repo.clone_from(
+                    clone_url,
+                    directory,
+                    depth=1,
+                    filter="blob:none",
+                    no_checkout=True,
+                    env={"GIT_TERMINAL_PROMPT": "0"},
+                )
+                commit = repo.head.commit
+                default_branch = repo.active_branch.name
+                paths: list[str] = []
+                source: dict[str, str] = {}
+                tree: dict[str, list[str]] = defaultdict(list)
+                languages: set[str] = set()
+
+                for item in commit.tree.traverse():
+                    if item.type != "blob" or any(part in SKIPPED for part in item.path.split("/")):
+                        continue
+                    if len(paths) >= self.settings.max_repository_files:
+                        break
+
+                    path = item.path
+                    paths.append(path)
+                    parent = path.split("/")[0] if "/" in path else "root"
+                    tree[parent].append(path)
+                    ext = "." + path.rsplit(".", 1)[-1].lower() if "." in path else ""
+                    if ext in LANGUAGE_BY_EXTENSION:
+                        languages.add(LANGUAGE_BY_EXTENSION[ext])
+                    if ext in TEXT_EXTENSIONS and item.size <= self.settings.max_file_bytes:
+                        try:
+                            source[path] = item.data_stream.read().decode("utf-8", errors="replace")
+                        except Exception as exc:
+                            logger.info("Skipping unreadable repository file %s: %s", path, exc)
+
+                snapshot = RepositorySnapshot(
+                    name=f"{owner}/{repo_name}",
+                    url=url,
+                    default_branch=default_branch,
+                    file_count=len(paths),
+                    languages=sorted(languages),
+                    files=paths,
+                    tree=dict(tree),
+                )
+                return snapshot, source
+        except GitCommandError as exc:
+            details = str(exc.stderr or exc)
+            logger.warning("Unable to clone public repository %s: %s", url, details)
+            lowered = details.lower()
+            if "not found" in lowered or "authentication failed" in lowered or "could not read username" in lowered:
+                raise HTTPException(404, "Repository could not be cloned. Confirm it is public and the URL is correct.") from exc
+            raise HTTPException(502, "GitHub could not be reached while reading the repository. Please try again.") from exc
+        except HTTPException:
+            raise
         except Exception as exc:
-            logger.warning("Unable to read repository %s: %s", url, exc)
-            raise HTTPException(404, "Repository could not be read. Confirm it is public and the URL is correct.") from exc
-        paths, source, tree = [], {}, defaultdict(list)
-        queue = list(contents)
-        while queue and len(paths) < self.settings.max_repository_files:
-            item = queue.pop(0)
-            if any(part in SKIPPED for part in item.path.split("/")):
-                continue
-            if item.type == "dir":
-                try: queue.extend(repo.get_contents(item.path))
-                except Exception: continue
-                continue
-            paths.append(item.path)
-            parent = item.path.split("/")[0] if "/" in item.path else "root"
-            tree[parent].append(item.path)
-            ext = "." + item.path.rsplit(".", 1)[-1].lower() if "." in item.path else ""
-            if ext in TEXT_EXTENSIONS and item.size <= self.settings.max_file_bytes:
-                try: source[item.path] = item.decoded_content.decode("utf-8", errors="replace")
-                except Exception: pass
-        languages = list((repo.get_languages() or {}).keys())
-        return RepositorySnapshot(name=repo.full_name, url=url, default_branch=repo.default_branch, file_count=len(paths), languages=languages, files=paths, tree=dict(tree)), source
+            logger.exception("Unable to inspect repository %s", url)
+            raise HTTPException(502, "Repository inspection failed. Please try again.") from exc
