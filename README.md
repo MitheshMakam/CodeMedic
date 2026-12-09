@@ -79,7 +79,7 @@ GitHub Repository
 ### Backend
 - FastAPI
 - Python
-- OpenAI API
+- Google Gemini API
 - GitHub API
 
 ### Deployment
@@ -129,8 +129,8 @@ pip install -r requirements.txt
 Create `.env` file:
 
 ```env
-OPENAI_API_KEY=your_api_key
-GITHUB_TOKEN=your_github_token
+GEMINI_API_KEY=your_google_ai_studio_api_key
+GEMINI_MODEL=gemini-3.8-flash
 CORS_ORIGINS=http://localhost:5173
 ```
 

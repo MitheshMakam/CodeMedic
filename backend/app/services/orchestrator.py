@@ -1,11 +1,11 @@
 from collections.abc import Iterator
 from app.schemas.review import ProgressEvent, RepositorySnapshot, ReviewResponse
-from app.services.openai_service import OpenAIReviewService
+from app.services.gemini_service import GeminiReviewService
 from app.services.scanner import scan
 
 class ReviewOrchestrator:
     stages = [("analyze", "Analyzing repository structure"), ("summary", "Creating architecture summary"), ("bugs", "Detecting bugs and code smells"), ("security", "Reviewing security posture"), ("readme", "Generating documentation"), ("tests", "Generating test strategy"), ("improve", "Prioritizing improvements")]
-    def __init__(self) -> None: self.ai = OpenAIReviewService()
+    def __init__(self) -> None: self.ai = GeminiReviewService()
 
     def run(self, snapshot: RepositorySnapshot, source: dict[str, str]) -> Iterator[ProgressEvent]:
         for stage, message in self.stages:

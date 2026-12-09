@@ -1,15 +1,8 @@
 import json
 import logging
-from collections import Counter
 
-from openai import (
-    APIConnectionError,
-    APITimeoutError,
-    AuthenticationError,
-    BadRequestError,
-    OpenAI,
-    RateLimitError,
-)
+from google import genai
+from google.genai import types
 
 from app.core.config import get_settings
 from app.schemas.review import Finding, RepositorySnapshot, ReviewResponse
@@ -39,11 +32,14 @@ STAGE_GUIDANCE = {
 }
 
 
-class OpenAIReviewService:
+class GeminiReviewService:
     def __init__(self) -> None:
         settings = get_settings()
-        self.client = OpenAI(api_key=settings.openai_api_key) if settings.openai_api_key else None
-        self.model = settings.openai_model
+        # OPENAI_API_KEY is accepted temporarily because the existing Render
+        # service currently stores a Gemini key under that old variable name.
+        api_key = (settings.gemini_api_key or settings.openai_api_key or "").strip().strip("\"'").strip()
+        self.client = genai.Client(api_key=api_key) if api_key else None
+        self.model = settings.gemini_model
 
     def review(
         self,
@@ -63,7 +59,7 @@ class OpenAIReviewService:
                 markdown=self._fallback(kind, snapshot, source, preflight),
                 findings=preflight,
                 snapshot=snapshot,
-                ai_notice="AI review is not configured on this backend. Set OPENAI_API_KEY in the Render service environment to enable in-depth analysis.",
+                ai_notice="Gemini review is not configured. Set GEMINI_API_KEY in Render; the existing OPENAI_API_KEY variable is also accepted temporarily.",
             )
 
         excerpts = self._select_excerpts(kind, source)
@@ -91,16 +87,16 @@ Return one JSON object with:
 
 For bugs and security, report only actionable issues supported by evidence. For tests, include concrete test cases and expected outcomes. For README, produce a usable draft and mark unknown facts as TODO. If there are no confirmed defects, say that clearly and list the inspected scope and remaining blind spots."""
         try:
-            completion = self.client.chat.completions.create(
+            completion = self.client.models.generate_content(
                 model=self.model,
-                messages=[
-                    {"role": "system", "content": "Return valid JSON only. Ground all claims in supplied repository evidence."},
-                    {"role": "user", "content": prompt},
-                ],
-                response_format={"type": "json_object"},
-                temperature=0.1,
+                contents=prompt,
+                config=types.GenerateContentConfig(
+                    system_instruction="Return valid JSON only. Ground all claims in supplied repository evidence.",
+                    response_mime_type="application/json",
+                    temperature=0.1,
+                ),
             )
-            payload = json.loads(completion.choices[0].message.content or "{}")
+            payload = json.loads(completion.text or "{}")
             findings = [Finding(**item) for item in payload.get("findings", []) if isinstance(item, dict)]
             markdown = payload.get("markdown")
             if not isinstance(markdown, str) or not markdown.strip():
@@ -126,15 +122,20 @@ For bugs and security, report only actionable issues supported by evidence. For 
 
     @staticmethod
     def _failure_notice(exc: Exception) -> str:
-        if isinstance(exc, AuthenticationError):
-            return "AI review failed because the configured OpenAI API key was rejected. Update OPENAI_API_KEY in Render."
-        if isinstance(exc, RateLimitError):
-            return "AI review is unavailable because the OpenAI project reached a rate or usage limit. Check its billing and limits."
-        if isinstance(exc, BadRequestError):
-            return "AI review rejected the configured model or request. Check OPENAI_MODEL and the Render logs."
-        if isinstance(exc, (APIConnectionError, APITimeoutError)):
-            return "AI review could not connect to the OpenAI service. Check the Render logs and retry."
-        return "AI review failed. Check the Render backend logs for the specific error and verify OPENAI_API_KEY and OPENAI_MODEL."
+        status = getattr(exc, "code", None) or getattr(exc, "status_code", None)
+        try:
+            status = int(status)
+        except (TypeError, ValueError):
+            status = None
+        if status == 401:
+            return "Gemini rejected the configured API key. Set a Google AI Studio key as GEMINI_API_KEY in Render."
+        if status == 403:
+            return "Gemini denied this key or project. Check that the Gemini API is enabled and the key restrictions allow this service."
+        if status == 429:
+            return "Gemini's request or free-tier quota is exhausted. Check the key's project usage and retry after the quota resets."
+        if status == 404:
+            return "The configured Gemini model was not found. Set GEMINI_MODEL to a model enabled for this key."
+        return "Gemini review failed. Check the Render backend logs and verify GEMINI_API_KEY and GEMINI_MODEL."
 
     @staticmethod
     def _select_excerpts(kind: str, source: dict[str, str]) -> str:

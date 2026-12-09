@@ -2,8 +2,11 @@ from functools import lru_cache
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 class Settings(BaseSettings):
+    gemini_api_key: str | None = None
+    gemini_model: str = "gemini-3.8-flash"
+    # Temporary compatibility: the existing Render service stores a Gemini
+    # API key under OPENAI_API_KEY. Remove this alias after migration.
     openai_api_key: str | None = None
-    openai_model: str = "gpt-4.1-mini"
     github_token: str | None = None
     cors_origins: str = "http://localhost:5173,http://127.0.0.1:5173,http://localhost:5174,http://127.0.0.1:5174,https://codemedic-repo.vercel.app"
     max_repository_files: int = 100

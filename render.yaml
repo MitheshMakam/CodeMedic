@@ -8,3 +8,5 @@ services:
     envVars:
       - key: PYTHON_VERSION
         value: 3.12.8
+      - key: GEMINI_MODEL
+        value: gemini-3.8-flash

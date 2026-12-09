@@ -2,7 +2,7 @@ import json
 from fastapi import APIRouter
 from fastapi.responses import StreamingResponse
 from app.schemas.review import CommitRequest, ExplainRequest, RepositoryRequest, ReviewResponse
-from app.services.openai_service import OpenAIReviewService
+from app.services.gemini_service import GeminiReviewService
 from app.services.orchestrator import ReviewOrchestrator
 from app.services.repository import RepositoryService
 from app.services.scanner import scan
@@ -15,7 +15,7 @@ def context(request: RepositoryRequest):
 def make_handler(kind: str, security_only: bool = False):
     def handler(request: RepositoryRequest) -> ReviewResponse:
         snapshot, source = context(request)
-        return OpenAIReviewService().review(kind, snapshot, source, scan(source, security_only=security_only))
+        return GeminiReviewService().review(kind, snapshot, source, scan(source, security_only=security_only))
     return handler
 
 router.post("/analyze", response_model=ReviewResponse)(make_handler("analysis"))
@@ -44,10 +44,10 @@ def explain(request: ExplainRequest) -> ReviewResponse:
         raise HTTPException(404, "The requested text file was not found or is too large to inspect.")
     focused = {request.path: source[request.path]}
     kind = f"explanation for {request.symbol or request.path}"
-    return OpenAIReviewService().review(kind, snapshot, focused, [])
+    return GeminiReviewService().review(kind, snapshot, focused, [])
 
 @router.post("/commit", response_model=ReviewResponse)
 def commit(request: CommitRequest) -> ReviewResponse:
     from app.schemas.review import RepositorySnapshot
     snapshot = RepositorySnapshot(name="Uncommitted changes", url="https://github.com", file_count=0)
-    return OpenAIReviewService().review("conventional commit message", snapshot, {"diff.patch": request.diff}, [])
+    return GeminiReviewService().review("conventional commit message", snapshot, {"diff.patch": request.diff}, [])
