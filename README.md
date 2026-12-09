@@ -137,7 +137,7 @@ CORS_ORIGINS=http://localhost:5173
 Run backend:
 
 ```bash
-uvicorn main:app --reload
+uvicorn app.main:app --reload
 ```
 
 Backend runs at:

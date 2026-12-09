@@ -1,7 +1,7 @@
 import re
 from fastapi import HTTPException
 
-GITHUB_URL = re.compile(r"^https?://github\.com/([^/]+)/([^/#?]+?)(?:\.git)?/?$")
+GITHUB_URL = re.compile(r"^https?://(?:www\.)?github\.com/([^/]+)/([^/#?]+?)(?:\.git)?/?$", re.IGNORECASE)
 
 def parse_github_url(url: str) -> tuple[str, str]:
     match = GITHUB_URL.match(url)

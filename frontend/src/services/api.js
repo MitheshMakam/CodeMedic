@@ -2,7 +2,7 @@ import axios from 'axios'
 
 // Vite proxies these routes to FastAPI in development. Production builds can
 // still set VITE_API_URL for a separately hosted API.
-const API = import.meta.env.VITE_API_URL || ''
+const API = import.meta.env.VITE_API_URL || (import.meta.env.DEV ? '' : '/api')
 const client = axios.create({ baseURL: API, timeout: 120000 })
 const offlineMessage = 'The review service is unavailable. Start the backend on port 8000, then try again.'
 
