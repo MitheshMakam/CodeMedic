@@ -14,6 +14,8 @@ logger = logging.getLogger(__name__)
 MAX_EXCERPT_FILES = 24
 MAX_EXCERPT_CHARS = 30_000
 FILE_CHAR_LIMIT = 4_000
+FOCUSED_EXCERPT_CHARS = 14_000
+FOCUSED_FILE_CHAR_LIMIT = 2_500
 
 STAGE_GUIDANCE = {
     "analysis": "Map the application architecture, identify runtime entry points, major components, data flow, dependencies, and operational assumptions. Cite concrete files and explain how components connect.",
@@ -43,7 +45,10 @@ class GeminiReviewService:
         api_key = (settings.gemini_api_key or settings.openai_api_key or "").strip().strip("\"'").strip()
         self.client = genai.Client(
             api_key=api_key,
-            http_options=types.HttpOptions(timeout=30_000),
+            http_options=types.HttpOptions(
+                timeout=35_000,
+                retry_options=types.HttpRetryOptions(attempts=1),
+            ),
         ) if api_key else None
         self.model = settings.gemini_model
 
@@ -68,7 +73,12 @@ class GeminiReviewService:
                 ai_notice="Gemini review is not configured. Set GEMINI_API_KEY in Render; the existing OPENAI_API_KEY variable is also accepted temporarily.",
             )
 
-        excerpts = self._select_excerpts(kind, source)
+        excerpts = self._select_excerpts(
+            kind,
+            source,
+            max_chars=FOCUSED_EXCERPT_CHARS,
+            file_char_limit=FOCUSED_FILE_CHAR_LIMIT,
+        )
         guidance = STAGE_GUIDANCE.get(kind.lower(), "Review the repository carefully and provide evidence-based, actionable feedback.")
         prompt = f"""You are CodeMedic, a senior engineer reviewing a public source repository.
 
@@ -100,6 +110,8 @@ For bugs and security, report only actionable issues supported by evidence. For 
                     system_instruction="Return valid JSON only. Ground all claims in supplied repository evidence.",
                     response_mime_type="application/json",
                     temperature=0.1,
+                    max_output_tokens=1800,
+                    thinking_config=types.ThinkingConfig(thinking_level="MINIMAL"),
                 ),
             )
             payload = json.loads(completion.text or "{}")
@@ -182,6 +194,7 @@ Return plain Markdown with these exact headings and order: ## ANALYZE, ## SUMMAR
                     system_instruction="Write concise, evidence-based Markdown. Do not add or omit section headings.",
                     temperature=0.1,
                     max_output_tokens=4500,
+                    thinking_config=types.ThinkingConfig(thinking_level="MINIMAL"),
                 ),
             )
             markdown = result.text or ""
@@ -245,11 +258,16 @@ Return plain Markdown with these exact headings and order: ## ANALYZE, ## SUMMAR
         if status == 503:
             return "Gemini is temporarily busy. Try again in a little while; the repository was loaded successfully."
         if status in {504, 408}:
-            return "Gemini took too long to respond. CodeMedic stopped waiting after 30 seconds; try again or use a smaller repository."
+            return "Gemini took too long to respond. CodeMedic stopped waiting after 35 seconds; try again or use a smaller repository."
         return "Gemini review failed. Check the Render backend logs and verify GEMINI_API_KEY and GEMINI_MODEL."
 
     @staticmethod
-    def _select_excerpts(kind: str, source: dict[str, str]) -> str:
+    def _select_excerpts(
+        kind: str,
+        source: dict[str, str],
+        max_chars: int = MAX_EXCERPT_CHARS,
+        file_char_limit: int = FILE_CHAR_LIMIT,
+    ) -> str:
         stage = kind.lower()
 
         def score(path: str) -> tuple[int, str]:
@@ -272,11 +290,11 @@ Return plain Markdown with these exact headings and order: ## ANALYZE, ## SUMMAR
 
         selected = sorted(source.items(), key=lambda entry: score(entry[0]))[:MAX_EXCERPT_FILES]
         excerpts: list[str] = []
-        remaining = MAX_EXCERPT_CHARS
+        remaining = max_chars
         for path, body in selected:
             if remaining <= 0:
                 break
-            content_limit = min(FILE_CHAR_LIMIT, remaining)
+            content_limit = min(file_char_limit, remaining)
             numbered = "\n".join(f"{number:>4}: {line}" for number, line in enumerate(body.splitlines(), 1))
             excerpt = numbered[:content_limit]
             if len(numbered) > content_limit:

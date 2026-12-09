@@ -8,8 +8,10 @@ class ReviewOrchestrator:
     def __init__(self) -> None: self.ai = GeminiReviewService()
 
     def run(self, snapshot: RepositorySnapshot, source: dict[str, str]) -> Iterator[ProgressEvent]:
-        for stage, message in self.stages:
-            yield ProgressEvent(step=stage, status="running", message=f"Queued for the single repository review: {message}")
+        first_stage, first_message = self.stages[0]
+        yield ProgressEvent(step=first_stage, status="running", message=first_message)
+        for stage, message in self.stages[1:]:
+            yield ProgressEvent(step=stage, status="queued", message=f"Waiting for Analyze: {message}")
 
         findings = scan(source)
         reports = self.ai.review_all(snapshot, source, findings)
