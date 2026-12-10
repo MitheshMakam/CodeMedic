@@ -1,6 +1,5 @@
 import logging
 import tempfile
-from base64 import b64encode
 from collections import OrderedDict, defaultdict
 from threading import RLock
 from time import monotonic
@@ -76,15 +75,6 @@ class RepositoryService:
             "GIT_CONFIG_KEY_1": "http.lowSpeedTime",
             "GIT_CONFIG_VALUE_1": "20",
         }
-        anonymous_git_env = git_env.copy()
-        github_token = (self.settings.github_token or "").strip()
-        if github_token:
-            credentials = b64encode(f"x-access-token:{github_token}".encode()).decode("ascii")
-            git_env.update({
-                "GIT_CONFIG_COUNT": "3",
-                "GIT_CONFIG_KEY_2": "http.https://github.com/.extraheader",
-                "GIT_CONFIG_VALUE_2": f"AUTHORIZATION: basic {credentials}",
-            })
 
         try:
             with tempfile.TemporaryDirectory(prefix="codemedic-repository-") as directory:
@@ -101,15 +91,7 @@ class RepositoryService:
                         env=env,
                     )
 
-                try:
-                    repo = clone(git_env)
-                except GitCommandError as exc:
-                    details = str(exc.stderr or exc).lower()
-                    if not github_token or not any(term in details for term in ("authentication failed", "invalid username or token", "401")):
-                        raise
-                    # A stale token should not prevent access to a public repo.
-                    logger.info("GitHub token was rejected; retrying public repository read without authentication")
-                    repo = clone(anonymous_git_env)
+                repo = clone(git_env)
                 try:
                     commit = repo.head.commit
                     default_branch = repo.active_branch.name
