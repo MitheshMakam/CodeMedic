@@ -38,6 +38,7 @@ class RepositorySnapshot(BaseModel):
     name: str
     url: str
     default_branch: str = "main"
+    commit_sha: str | None = None
     file_count: int
     languages: list[str] = []
     files: list[str] = []

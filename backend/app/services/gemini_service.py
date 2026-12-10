@@ -1,6 +1,10 @@
 import json
 import logging
 import re
+from collections import OrderedDict
+from hashlib import sha256
+from threading import RLock
+from time import monotonic
 
 from google import genai
 from google.genai import types
@@ -16,6 +20,109 @@ MAX_EXCERPT_CHARS = 30_000
 FILE_CHAR_LIMIT = 4_000
 FOCUSED_EXCERPT_CHARS = 14_000
 FOCUSED_FILE_CHAR_LIMIT = 2_500
+CACHE_SUCCESS_SECONDS = 15 * 60
+CACHE_FAILURE_SECONDS = 45
+CACHE_MAX_ENTRIES = 64
+PROVIDER_BUSY_COOLDOWN_SECONDS = 60
+PROVIDER_LIMIT_COOLDOWN_SECONDS = 15 * 60
+
+_REPORT_CACHE: OrderedDict[str, tuple[float, object]] = OrderedDict()
+_REPORT_CACHE_LOCK = RLock()
+_PROVIDER_COOLDOWN_UNTIL = 0.0
+_PROVIDER_COOLDOWN_STATUS: int | None = None
+
+
+def _review_fingerprint(snapshot: RepositorySnapshot, source: dict[str, str]) -> str:
+    digest = sha256()
+    metadata = {
+        "url": snapshot.url,
+        "branch": snapshot.default_branch,
+        "commit": snapshot.commit_sha,
+        "file_count": snapshot.file_count,
+        "languages": snapshot.languages,
+        "files": snapshot.files,
+    }
+    digest.update(json.dumps(metadata, sort_keys=True).encode("utf-8"))
+    digest.update(b"\0")
+    for path, contents in sorted(source.items()):
+        digest.update(path.encode("utf-8", errors="replace"))
+        digest.update(b"\0")
+        digest.update(contents.encode("utf-8", errors="replace"))
+        digest.update(b"\0")
+    return digest.hexdigest()
+
+
+def _copy_report(value):
+    if isinstance(value, dict):
+        return {key: report.model_copy(deep=True) for key, report in value.items()}
+    return value.model_copy(deep=True)
+
+
+def _cache_get(key: str):
+    with _REPORT_CACHE_LOCK:
+        entry = _REPORT_CACHE.get(key)
+        if not entry:
+            return None
+        expires_at, value = entry
+        if expires_at <= monotonic():
+            del _REPORT_CACHE[key]
+            return None
+        _REPORT_CACHE.move_to_end(key)
+        return _copy_report(value)
+
+
+def _cache_put(key: str, value) -> None:
+    if isinstance(value, dict):
+        successful = bool(value) and all(report.ai_enriched and not report.ai_notice for report in value.values())
+    else:
+        successful = value.ai_enriched and not value.ai_notice
+    ttl = CACHE_SUCCESS_SECONDS if successful else CACHE_FAILURE_SECONDS
+    with _REPORT_CACHE_LOCK:
+        _REPORT_CACHE[key] = (monotonic() + ttl, _copy_report(value))
+        _REPORT_CACHE.move_to_end(key)
+        while len(_REPORT_CACHE) > CACHE_MAX_ENTRIES:
+            _REPORT_CACHE.popitem(last=False)
+
+
+def _status_code(exc: Exception) -> int | None:
+    try:
+        return int(getattr(exc, "code", None) or getattr(exc, "status_code", None))
+    except (TypeError, ValueError):
+        return None
+
+
+def _record_provider_failure(exc: Exception) -> None:
+    global _PROVIDER_COOLDOWN_UNTIL, _PROVIDER_COOLDOWN_STATUS
+    status = _status_code(exc)
+    if status in {401, 403, 429}:
+        cooldown = PROVIDER_LIMIT_COOLDOWN_SECONDS
+    elif status in {408, 503, 504}:
+        cooldown = PROVIDER_BUSY_COOLDOWN_SECONDS
+    else:
+        return
+    with _REPORT_CACHE_LOCK:
+        _PROVIDER_COOLDOWN_UNTIL = monotonic() + cooldown
+        _PROVIDER_COOLDOWN_STATUS = status
+
+
+def _clear_provider_cooldown() -> None:
+    global _PROVIDER_COOLDOWN_UNTIL, _PROVIDER_COOLDOWN_STATUS
+    with _REPORT_CACHE_LOCK:
+        _PROVIDER_COOLDOWN_UNTIL = 0.0
+        _PROVIDER_COOLDOWN_STATUS = None
+
+
+def _provider_pause_notice() -> str | None:
+    with _REPORT_CACHE_LOCK:
+        remaining = int(_PROVIDER_COOLDOWN_UNTIL - monotonic())
+        status = _PROVIDER_COOLDOWN_STATUS
+    if remaining <= 0:
+        return None
+    if status == 429:
+        return f"Gemini's rate or free-tier quota was reached. To avoid spending more requests, CodeMedic is using its local review for the next {remaining} seconds."
+    if status in {401, 403}:
+        return f"Gemini authentication is paused after an API credential error. CodeMedic is using its local review for the next {remaining} seconds."
+    return f"Gemini is temporarily busy. CodeMedic is using its local review and will retry after {remaining} seconds."
 
 STAGE_GUIDANCE = {
     "analysis": "Map the application architecture, identify runtime entry points, major components, data flow, dependencies, and operational assumptions. Cite concrete files and explain how components connect.",
@@ -46,7 +153,7 @@ class GeminiReviewService:
         self.client = genai.Client(
             api_key=api_key,
             http_options=types.HttpOptions(
-                timeout=35_000,
+                timeout=25_000,
                 retry_options=types.HttpRetryOptions(attempts=1),
             ),
         ) if api_key else None
@@ -59,12 +166,31 @@ class GeminiReviewService:
         source: dict[str, str],
         preflight: list[Finding],
     ) -> ReviewResponse:
+        fingerprint = _review_fingerprint(snapshot, source)
+        cache_prefix = f"{fingerprint}:{self.model}"
+        all_cached = _cache_get(f"{cache_prefix}:all")
+        stage_name = {
+            "analysis": "analyze",
+            "repository summary": "summary",
+            "bug detection": "bugs",
+            "security review": "security",
+            "unit test plan": "tests",
+            "readme generator": "readme",
+            "improvement plan": "improve",
+        }.get(kind.lower(), kind.lower())
+        if isinstance(all_cached, dict) and stage_name in all_cached:
+            return all_cached[stage_name]
+        cache_key = f"{cache_prefix}:{stage_name}"
+        cached = _cache_get(cache_key)
+        if isinstance(cached, ReviewResponse):
+            return cached
+
         overview = (
             f"{snapshot.name} contains {snapshot.file_count} inspected files and uses "
             f"{', '.join(snapshot.languages) or 'an undetected stack'}."
         )
         if not self.client:
-            return ReviewResponse(
+            response = ReviewResponse(
                 title=kind.title(),
                 overview=overview,
                 markdown=self._fallback(kind, snapshot, source, preflight),
@@ -72,6 +198,21 @@ class GeminiReviewService:
                 snapshot=snapshot,
                 ai_notice="Gemini review is not configured. Set GEMINI_API_KEY in Render; the existing OPENAI_API_KEY variable is also accepted temporarily.",
             )
+            _cache_put(cache_key, response)
+            return response
+
+        pause_notice = _provider_pause_notice()
+        if pause_notice:
+            response = ReviewResponse(
+                title=kind.title(),
+                overview=overview,
+                markdown=self._fallback(kind, snapshot, source, preflight),
+                findings=preflight,
+                snapshot=snapshot,
+                ai_notice=pause_notice,
+            )
+            _cache_put(cache_key, response)
+            return response
 
         excerpts = self._select_excerpts(
             kind,
@@ -119,7 +260,8 @@ For bugs and security, report only actionable issues supported by evidence. For 
             markdown = payload.get("markdown")
             if not isinstance(markdown, str) or not markdown.strip():
                 raise ValueError("The AI response did not include a report.")
-            return ReviewResponse(
+            _clear_provider_cooldown()
+            response = ReviewResponse(
                 title=kind.title(),
                 overview=payload.get("overview") or overview,
                 markdown=markdown,
@@ -127,9 +269,12 @@ For bugs and security, report only actionable issues supported by evidence. For 
                 snapshot=snapshot,
                 ai_enriched=True,
             )
+            _cache_put(cache_key, response)
+            return response
         except Exception as exc:
             logger.exception("AI review failed for %s using model %s", kind, self.model)
-            return ReviewResponse(
+            _record_provider_failure(exc)
+            response = ReviewResponse(
                 title=kind.title(),
                 overview=overview,
                 markdown=self._fallback(kind, snapshot, source, preflight),
@@ -137,6 +282,8 @@ For bugs and security, report only actionable issues supported by evidence. For 
                 snapshot=snapshot,
                 ai_notice=self._failure_notice(exc),
             )
+            _cache_put(cache_key, response)
+            return response
 
     def review_all(
         self,
@@ -146,6 +293,11 @@ For bugs and security, report only actionable issues supported by evidence. For 
     ) -> dict[str, ReviewResponse]:
         """Produce the full seven-section review in one bounded Gemini request."""
         stages = ["analyze", "summary", "bugs", "security", "readme", "tests", "improve"]
+        fingerprint = _review_fingerprint(snapshot, source)
+        cache_key = f"{fingerprint}:{self.model}:all"
+        cached = _cache_get(cache_key)
+        if isinstance(cached, dict):
+            return cached
 
         def local_findings(stage: str) -> list[Finding]:
             if stage in {"analyze", "bugs"}:
@@ -155,7 +307,7 @@ For bugs and security, report only actionable issues supported by evidence. For 
             return []
 
         if not self.client:
-            return {
+            reports = {
                 stage: ReviewResponse(
                     title=stage.title(),
                     overview=f"{snapshot.name} contains {snapshot.file_count} inspected files and uses {', '.join(snapshot.languages) or 'an undetected stack'}.",
@@ -166,6 +318,24 @@ For bugs and security, report only actionable issues supported by evidence. For 
                 )
                 for stage in stages
             }
+            _cache_put(cache_key, reports)
+            return reports
+
+        pause_notice = _provider_pause_notice()
+        if pause_notice:
+            reports = {
+                stage: ReviewResponse(
+                    title=stage.title(),
+                    overview=f"{snapshot.name} contains {snapshot.file_count} inspected files and uses {', '.join(snapshot.languages) or 'an undetected stack'}.",
+                    markdown=self._fallback(stage, snapshot, source, preflight),
+                    findings=local_findings(stage),
+                    snapshot=snapshot,
+                    ai_notice=pause_notice,
+                )
+                for stage in stages
+            }
+            _cache_put(cache_key, reports)
+            return reports
 
         guidance = "\n".join(f"{stage.upper()}: {STAGE_GUIDANCE[stage]}" for stage in stages)
         excerpts = self._select_excerpts("analysis", source)
@@ -193,7 +363,7 @@ Return plain Markdown with these exact headings and order: ## ANALYZE, ## SUMMAR
                 config=types.GenerateContentConfig(
                     system_instruction="Write concise, evidence-based Markdown. Do not add or omit section headings.",
                     temperature=0.1,
-                    max_output_tokens=4500,
+                    max_output_tokens=2800,
                     thinking_config=types.ThinkingConfig(thinking_level="MINIMAL"),
                 ),
             )
@@ -225,10 +395,14 @@ Return plain Markdown with these exact headings and order: ## ANALYZE, ## SUMMAR
                     snapshot=snapshot,
                     ai_enriched=True,
                 )
+            if all(report.ai_enriched for report in reports.values()):
+                _clear_provider_cooldown()
+            _cache_put(cache_key, reports)
             return reports
         except Exception as exc:
             logger.exception("Gemini full review failed using model %s", self.model)
-            return {
+            _record_provider_failure(exc)
+            reports = {
                 stage: ReviewResponse(
                     title=stage.title(),
                     overview=f"{snapshot.name} contains {snapshot.file_count} inspected files and uses {', '.join(snapshot.languages) or 'an undetected stack'}.",
@@ -239,14 +413,12 @@ Return plain Markdown with these exact headings and order: ## ANALYZE, ## SUMMAR
                 )
                 for stage in stages
             }
+            _cache_put(cache_key, reports)
+            return reports
 
     @staticmethod
     def _failure_notice(exc: Exception) -> str:
-        status = getattr(exc, "code", None) or getattr(exc, "status_code", None)
-        try:
-            status = int(status)
-        except (TypeError, ValueError):
-            status = None
+        status = _status_code(exc)
         if status == 401:
             return "Gemini rejected the configured API key. Set a Google AI Studio key as GEMINI_API_KEY in Render."
         if status == 403:
@@ -258,7 +430,7 @@ Return plain Markdown with these exact headings and order: ## ANALYZE, ## SUMMAR
         if status == 503:
             return "Gemini is temporarily busy. Try again in a little while; the repository was loaded successfully."
         if status in {504, 408}:
-            return "Gemini took too long to respond. CodeMedic stopped waiting after 35 seconds; try again or use a smaller repository."
+            return "Gemini took too long to respond. CodeMedic stopped waiting after 25 seconds and will use local repository analysis briefly to avoid repeated requests."
         return "Gemini review failed. Check the Render backend logs and verify GEMINI_API_KEY and GEMINI_MODEL."
 
     @staticmethod
@@ -315,6 +487,25 @@ Return plain Markdown with these exact headings and order: ## ANALYZE, ## SUMMAR
         top_level = sorted(snapshot.tree)
         entrypoints = [path for path in snapshot.files if path.rsplit("/", 1)[-1].lower() in {"main.py", "app.py", "index.js", "index.jsx", "main.jsx", "server.js"}]
         test_files = [path for path in snapshot.files if "test" in path.lower() or "spec" in path.lower()]
+        package = {}
+        if "package.json" in source:
+            try:
+                package = json.loads(source["package.json"])
+            except (TypeError, json.JSONDecodeError):
+                package = {}
+        scripts = package.get("scripts", {}) if isinstance(package.get("scripts", {}), dict) else {}
+        dependencies = {
+            **(package.get("dependencies", {}) if isinstance(package.get("dependencies", {}), dict) else {}),
+            **(package.get("devDependencies", {}) if isinstance(package.get("devDependencies", {}), dict) else {}),
+        }
+        config_paths = [
+            path for path in snapshot.files
+            if path.rsplit("/", 1)[-1].lower() in {
+                "package.json", "pyproject.toml", "requirements.txt", "cargo.toml", "go.mod",
+                "pom.xml", "dockerfile", "render.yaml", "vercel.json", "vite.config.js",
+                "vite.config.ts", "tsconfig.json",
+            }
+        ]
         issue_lines = "\n".join(
             f"- **{item.severity.value.upper()}** `{item.path or 'repository'}`{f':{item.line}' if item.line else ''}: {item.title}. {item.description} Recommendation: {item.recommendation}"
             for item in findings
@@ -331,10 +522,46 @@ Return plain Markdown with these exact headings and order: ## ANALYZE, ## SUMMAR
             detail = f"### Scope and blind spots\n{scope} The deterministic security scan checks a small set of text patterns only; it does not validate authentication flows, dependency vulnerabilities, deployment secrets, or runtime behavior."
         elif kind.lower() in {"bugs", "bug detection"}:
             detail = f"### Scope and blind spots\n{scope} These pattern checks cannot reason about program behavior or prove absence of defects. Review edge cases and runtime paths manually or enable AI review."
-        elif kind.lower() in {"analyze", "analysis", "repository summary"}:
+        elif kind.lower() in {"analyze", "analysis", "summary", "repository summary"}:
             entries = "\n".join(f"- `{path}`" for path in entrypoints[:12]) or "- No conventional entry point was identified by filename."
             folders = "\n".join(f"- `{path}/`" if path != "root" else "- Root-level files" for path in top_level[:20]) or "- No directory inventory available."
-            detail = f"### Repository map\n{folders}\n\n### Likely entry points\n{entries}\n\n### Review scope\n{scope} Stack inferred from file extensions: {stack}. This deterministic view lists repository structure but does not trace calls or runtime data flow."
+            config = "\n".join(f"- `{path}`" for path in config_paths[:20]) or "- No supported project manifest or deployment config was found."
+            script_lines = "\n".join(f"- `{name}`: `{command}`" for name, command in list(scripts.items())[:15]) or "- No package scripts were found."
+            dependency_lines = ", ".join(f"`{name}`" for name in sorted(dependencies)[:20]) or "No package.json dependencies were available."
+            module_links = []
+            symbols = []
+            import_pattern = re.compile(r"^\s*(?:import\s+.+?\s+from\s+|(?:const|let|var)\s+.+?=\s*require\s*\()\s*['\"]([^'\"]+)['\"]")
+            python_import_pattern = re.compile(r"^\s*(?:from\s+([\w.]+)\s+import\b|import\s+([\w.]+))")
+            symbol_pattern = re.compile(r"^\s*(?:export\s+)?(?:default\s+)?(?:async\s+)?(?:function|class)\s+([A-Za-z_$][\w$]*)|^\s*export\s+(?:const|let|var)\s+([A-Za-z_$][\w$]*)")
+            python_symbol_pattern = re.compile(r"^\s*(?:async\s+def|def|class)\s+([A-Za-z_][\w]*)\b")
+            for path, body in source.items():
+                path_imports = []
+                for line_number, line in enumerate(body.splitlines(), 1):
+                    imported = import_pattern.search(line) or python_import_pattern.search(line)
+                    if imported and len(path_imports) < 8:
+                        module_name = next((group for group in imported.groups() if group), "")
+                        path_imports.append(f"`{module_name}` (line {line_number})")
+                    declared = (python_symbol_pattern if path.lower().endswith(".py") else symbol_pattern).search(line)
+                    if declared and len(symbols) < 30:
+                        name = next((group for group in declared.groups() if group), "")
+                        symbols.append(f"`{name}` in `{path}`:{line_number}")
+                if path_imports and len(module_links) < 12:
+                    module_links.append(f"- `{path}` imports " + ", ".join(path_imports))
+            links = "\n".join(module_links) or "- No imports matched the supported JavaScript or Python patterns."
+            declarations = ", ".join(symbols[:20]) or "No exported functions, classes, or components were identified by the local parser."
+            package_name = package.get("name")
+            framework_candidates = [name for name in ("react", "next", "vite", "vue", "express", "fastapi", "django", "flask") if name in dependencies]
+            project_facts = [f"- Manifest name: `{package_name}`" if package_name else "- No manifest name was declared."]
+            if package.get("main"):
+                project_facts.append(f"- Package entry: `{package['main']}`")
+            project_facts.append(f"- Framework/runtime dependencies detected: {', '.join(f'`{item}`' for item in framework_candidates) or 'none from the inspected package manifest'}")
+            detail = (
+                f"### Repository map\n{folders}\n\n### Startup and project configuration\n{entries}\n\n"
+                f"### Configuration evidence\n{config}\n\n### Package facts\n" + "\n".join(project_facts) +
+                f"\n\n### Available package commands\n{script_lines}\n\n### Declared dependencies (first 20 alphabetically)\n{dependency_lines}\n\n"
+                f"### Observed module imports\n{links}\n\n### Declared functions and components\n{declarations}\n\n"
+                f"### Review scope\n{scope} Stack inferred from file extensions: {stack}. This local inventory reports declarations and direct imports; it does not claim to execute code or trace runtime data flow."
+            )
         else:
             priorities = []
             if not test_files:
@@ -342,11 +569,13 @@ Return plain Markdown with these exact headings and order: ## ANALYZE, ## SUMMAR
             if findings:
                 priorities.append("Resolve and regression-test the detected findings.")
             priorities.extend(["Document verified setup and deployment steps.", "Enable AI review for code-aware, prioritized recommendations."])
+            if scripts:
+                priorities.append("Use the repository's declared commands: " + ", ".join(f"`{name}`" for name in list(scripts)[:5]) + ".")
             detail = "### Prioritized next steps\n" + "\n".join(f"{i}. {item}" for i, item in enumerate(priorities, 1))
 
         return (
             f"## {title} report\n\n**Repository:** [{snapshot.name}]({snapshot.url})  \n"
             f"**Stack:** {stack}  \n**Files in snapshot:** {snapshot.file_count}  \n**Readable text files:** {len(source)}\n\n"
             f"{detail}\n\n### Rule-based findings\n{issue_lines}\n\n"
-            "> This is a limited deterministic report. Enable AI review for semantic, code-aware analysis."
+            "> Deterministic evidence comes from repository paths, manifests, declarations, imports, and configured pattern checks. Gemini enrichment may be unavailable because of provider load or free-tier limits; this report does not claim runtime verification."
         )
