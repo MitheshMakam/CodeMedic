@@ -23,8 +23,7 @@ def root():
     return {"name": "CodeMedic AI API", "status": "ok", "docs": "/docs", "health": "/health"}
 
 @app.get("/health")
-@limiter.limit("60/minute")
-def health(request: Request): return {"status": "ok"}
+def health(): return {"status": "ok"}
 
 @app.exception_handler(Exception)
 async def unhandled_exception(_: Request, exc: Exception):
